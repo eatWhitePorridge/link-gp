@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import base64
+import runpy
 import tempfile
 import unittest
 from pathlib import Path
@@ -206,6 +207,31 @@ class GoPayCheckoutEligibilityTests(unittest.TestCase):
 
 
 class GoPayApprovalTests(unittest.TestCase):
+    def test_direct_script_execution_can_import_embedded_sentinel(self) -> None:
+        namespace = runpy.run_path(
+            str(Path(gopay_extract.__file__).resolve()),
+            run_name="gopay_direct_test",
+        )
+        session = Mock()
+        session.headers = {"Authorization": "Bearer access-token"}
+        session.post.return_value = FakeResponse({"token": "challenge-token"})
+
+        class FakeSentinelGenerator:
+            def __init__(self, **_kwargs: object) -> None:
+                pass
+
+            def requirements_token(self) -> str:
+                return "requirements-token"
+
+        namespace["log_event"] = Mock()
+        with patch("gopay.sentinel.SentinelGenerator", FakeSentinelGenerator):
+            headers = namespace["build_approve_sentinel_headers"](
+                session,
+                "device-id",
+            )
+
+        self.assertIn("OpenAI-Sentinel-Token", headers)
+
     def test_embedded_sentinel_builds_all_headers_and_restores_session(self) -> None:
         device_id = "device-id"
         original_headers = {

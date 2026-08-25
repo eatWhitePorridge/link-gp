@@ -1589,7 +1589,7 @@ def build_checkout_sentinel_headers(
     *,
     flow: str = "checkout_session_approval",
 ) -> dict[str, str]:
-    from .sentinel import SentinelGenerator
+    from gopay.sentinel import SentinelGenerator
 
     profile = _sentinel_profile()
     flow = str(flow or "checkout_session_approval").strip() or "checkout_session_approval"
