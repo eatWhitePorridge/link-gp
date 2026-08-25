@@ -206,6 +206,95 @@ class GoPayCheckoutEligibilityTests(unittest.TestCase):
 
 
 class GoPayApprovalTests(unittest.TestCase):
+    def test_embedded_sentinel_builds_all_headers_and_restores_session(self) -> None:
+        device_id = "device-id"
+        original_headers = {
+            "Authorization": "Bearer access-token",
+            "Content-Type": "application/json",
+            "Origin": "https://chatgpt.com",
+            "oai-device-id": device_id,
+            "X-Unrelated": "preserved",
+        }
+        session = Mock()
+        session.headers = dict(original_headers)
+        session.post.return_value = FakeResponse(
+            {
+                "token": "challenge-token",
+                "turnstile": {"dx": "turnstile-challenge"},
+                "proofofwork": {
+                    "required": True,
+                    "seed": "proof-seed",
+                    "difficulty": "0f",
+                },
+                "so": {"required": True, "snapshot_dx": "observer-challenge"},
+            }
+        )
+
+        class FakeSentinelGenerator:
+            def __init__(self, **kwargs: object) -> None:
+                self.kwargs = kwargs
+
+            def requirements_token(self) -> str:
+                return "requirements-token"
+
+            def solve_pow(self, seed: str, difficulty: str) -> str:
+                self.proof_args = (seed, difficulty)
+                return "proof-token"
+
+            async def _solve_turnstile_t(self, **kwargs: object) -> str:
+                self.turnstile_args = kwargs
+                return "turnstile-token"
+
+            async def _solve_session_observer_token(self, **kwargs: object) -> str:
+                self.observer_args = kwargs
+                return "observer-token"
+
+        with (
+            patch("gopay.sentinel.SentinelGenerator", FakeSentinelGenerator),
+            patch.object(gopay_extract, "log_event"),
+        ):
+            headers = gopay_extract.build_approve_sentinel_headers(session, device_id)
+
+        self.assertEqual(session.headers, original_headers)
+        request = session.post.call_args
+        self.assertEqual(request.args[0], gopay_extract.CHECKOUT_SENTINEL_REQ_URL)
+        self.assertNotIn("Authorization", request.kwargs["headers"])
+        self.assertEqual(json.loads(request.kwargs["data"])["id"], device_id)
+        sentinel = json.loads(headers["OpenAI-Sentinel-Token"])
+        self.assertEqual(
+            sentinel,
+            {
+                "p": "proof-token",
+                "t": "turnstile-token",
+                "c": "challenge-token",
+                "id": device_id,
+                "flow": "checkout_session_approval",
+            },
+        )
+        self.assertEqual(headers["OAI-Telemetry"], "[1,null]")
+        self.assertEqual(headers["OpenAI-Sentinel-So-Token"], "observer-token")
+
+    def test_embedded_sentinel_omits_so_token_when_not_required(self) -> None:
+        session = Mock()
+        session.headers = {"Authorization": "Bearer access-token"}
+        session.post.return_value = FakeResponse({"token": "challenge-token"})
+
+        class FakeSentinelGenerator:
+            def __init__(self, **_kwargs: object) -> None:
+                pass
+
+            def requirements_token(self) -> str:
+                return "requirements-token"
+
+        with (
+            patch("gopay.sentinel.SentinelGenerator", FakeSentinelGenerator),
+            patch.object(gopay_extract, "log_event"),
+        ):
+            headers = gopay_extract.build_approve_sentinel_headers(session, "device-id")
+
+        self.assertNotIn("OpenAI-Sentinel-So-Token", headers)
+        self.assertEqual(session.headers["Authorization"], "Bearer access-token")
+
     def test_http_200_blocked_is_a_business_rejection(self) -> None:
         with self.assertRaisesRegex(
             gopay_extract.GoPayApproveBlockedError,

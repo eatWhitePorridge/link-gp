@@ -12,7 +12,7 @@ WORKDIR /app
 COPY gopay-link/requirements.txt /tmp/requirements.txt
 
 RUN apt-get update \
-    && apt-get install --no-install-recommends -y ca-certificates \
+    && apt-get install --no-install-recommends -y ca-certificates nodejs \
     && rm -rf /var/lib/apt/lists/* \
     && pip install --no-cache-dir -r /tmp/requirements.txt \
     && rm -f /tmp/requirements.txt \
@@ -21,7 +21,13 @@ RUN apt-get update \
     && chown -R app:app /data
 
 COPY --chown=app:app payment_batch.py ./payment_batch.py
-COPY --chown=app:app gopay/__init__.py gopay/gopay_extract.py ./gopay/
+COPY --chown=app:app \
+    gopay/__init__.py \
+    gopay/gopay_extract.py \
+    gopay/pkce.py \
+    gopay/sentinel.py \
+    gopay/sentinel_turnstile_node.js \
+    ./gopay/
 COPY --chown=app:app upi/stripe_token.py ./upi/
 COPY --chown=app:app gopay-link/app.py ./gopay-link/app.py
 COPY --chown=app:app gopay-link/static/ ./gopay-link/static/

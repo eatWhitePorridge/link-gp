@@ -16,6 +16,7 @@ passive captcha data, redirect results, and full redirect URLs are redacted.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import html
 import json
@@ -80,6 +81,18 @@ CHATGPT_CLIENT_VERSION = os.environ.get(
 CHATGPT_CLIENT_BUILD_NUMBER = os.environ.get(
     "GOPAY_CHATGPT_CLIENT_BUILD_NUMBER", "9793347"
 ).strip()
+CHECKOUT_SENTINEL_VERSION = (
+    os.environ.get("GOPAY_CHECKOUT_SENTINEL_VERSION", "20260219f9f6").strip()
+    or "20260219f9f6"
+)
+CHECKOUT_SENTINEL_REQ_URL = "https://chatgpt.com/backend-api/sentinel/req"
+CHECKOUT_SENTINEL_FRAME_URL = (
+    "https://chatgpt.com/backend-api/sentinel/frame.html?sv="
+    f"{CHECKOUT_SENTINEL_VERSION}"
+)
+CHECKOUT_SENTINEL_VERSIONED_SDK_URL = (
+    f"https://chatgpt.com/sentinel/{CHECKOUT_SENTINEL_VERSION}/sdk.js"
+)
 
 _log_file = LOG_DIR / f"gopay_{time.strftime('%Y%m%d-%H%M%S')}.log"
 _dump_counter = 0
@@ -1576,9 +1589,38 @@ def build_checkout_sentinel_headers(
     *,
     flow: str = "checkout_session_approval",
 ) -> dict[str, str]:
-    from nicepay.nicepay_link_extractor.kakao_extract import checkout_sentinel_headers
+    from .sentinel import SentinelGenerator
 
     profile = _sentinel_profile()
+    flow = str(flow or "checkout_session_approval").strip() or "checkout_session_approval"
+    generator = SentinelGenerator(
+        device_id=device_id,
+        user_agent=profile.user_agent,
+        sdk_url=CHECKOUT_SENTINEL_VERSIONED_SDK_URL,
+        frame_url=CHECKOUT_SENTINEL_FRAME_URL,
+        versioned_sdk_url=CHECKOUT_SENTINEL_VERSIONED_SDK_URL,
+        location_search_keys="sv",
+        sec_ch_ua=profile.sec_ch_ua,
+        sec_ch_ua_platform=profile.sec_ch_ua_platform,
+        resolution=profile.resolution,
+        language=profile.language,
+        cores=profile.cores,
+        timezone_offset_min=profile.timezone_offset_min,
+        timezone_label=profile.timezone_label,
+        timezone_id=profile.timezone_id,
+        platform_os=profile.platform_os,
+        browser=profile.browser,
+        chrome_major=profile.chrome_major,
+        chrome_full_version=profile.chrome_full_version,
+        device_memory=profile.device_memory,
+        max_touch_points=profile.max_touch_points,
+    )
+    requirements_p = generator.requirements_token()
+    request_body = {
+        "p": requirements_p,
+        "id": device_id,
+        "flow": flow,
+    }
     removable = (
         "Authorization",
         "Content-Type",
@@ -1600,14 +1642,84 @@ def build_checkout_sentinel_headers(
             saved[name] = session.headers.pop(name)
     os.environ.setdefault("SENTINEL_TURNSTILE_WORKERS", "1")
     try:
-        headers = checkout_sentinel_headers(
-            session,
-            device_id,
-            profile,
-            flow=flow,
+        response = session.post(
+            CHECKOUT_SENTINEL_REQ_URL,
+            data=json.dumps(request_body, separators=(",", ":")),
+            headers={
+                "Content-Type": "text/plain;charset=UTF-8",
+                "Origin": "https://chatgpt.com",
+                "Referer": CHECKOUT_SENTINEL_FRAME_URL,
+                "User-Agent": profile.user_agent,
+                "sec-ch-ua": profile.sec_ch_ua,
+                "sec-ch-ua-mobile": "?0",
+                "sec-ch-ua-platform": profile.sec_ch_ua_platform,
+            },
+            timeout=CHATGPT_TIMEOUT,
         )
     finally:
         session.headers.update(saved)
+
+    if response.status_code != 200:
+        raise GoPayError(f"GoPay approve Sentinel HTTP {response.status_code}")
+    try:
+        payload = response.json() or {}
+    except (TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise GoPayError("GoPay approve Sentinel returned invalid JSON") from exc
+    if not isinstance(payload, Mapping):
+        raise GoPayError("GoPay approve Sentinel returned invalid payload")
+    challenge_token = str(payload.get("token") or "")
+    if not challenge_token:
+        raise GoPayError("GoPay approve Sentinel response missing token")
+
+    turnstile_field: str | None = None
+    turnstile = payload.get("turnstile") or {}
+    if isinstance(turnstile, Mapping) and turnstile.get("dx"):
+        turnstile_field = asyncio.run(
+            generator._solve_turnstile_t(  # noqa: SLF001 - embedded SDK runtime
+                requirements_p=requirements_p,
+                response=dict(payload),
+            )
+        )
+        if not turnstile_field:
+            raise GoPayError("GoPay approve Sentinel turnstile token missing")
+
+    proof = requirements_p
+    pow_config = payload.get("proofofwork") or {}
+    if isinstance(pow_config, Mapping) and pow_config.get("required"):
+        seed = str(pow_config.get("seed") or "")
+        if not seed:
+            raise GoPayError("GoPay approve Sentinel proof seed missing")
+        proof = generator.solve_pow(seed, str(pow_config.get("difficulty") or ""))
+
+    session_observer_token = ""
+    session_observer = payload.get("so") or {}
+    if isinstance(session_observer, Mapping) and session_observer.get("required"):
+        session_observer_token = asyncio.run(
+            generator._solve_session_observer_token(  # noqa: SLF001 - embedded SDK runtime
+                requirements_p=requirements_p,
+                response=dict(payload),
+                flow=flow,
+            )
+        )
+        if not session_observer_token:
+            raise GoPayError("GoPay approve Sentinel session observer token missing")
+
+    headers = {
+        "OpenAI-Sentinel-Token": json.dumps(
+            {
+                "p": proof,
+                "t": turnstile_field,
+                "c": challenge_token,
+                "id": device_id,
+                "flow": flow,
+            },
+            separators=(",", ":"),
+        ),
+        "OAI-Telemetry": "[1,null]",
+    }
+    if session_observer_token:
+        headers["OpenAI-Sentinel-So-Token"] = session_observer_token
+
     sentinel_token = str(headers.get("OpenAI-Sentinel-Token") or "")
     telemetry = str(headers.get("OAI-Telemetry") or "")
     if not sentinel_token or not telemetry:
