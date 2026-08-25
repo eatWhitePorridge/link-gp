@@ -1,0 +1,10 @@
+{
+  "name": "gopay-link",
+  "version": "0.1.0",
+  "private": true,
+  "description": "GoPay checkout link extraction workspace",
+  "license": "MIT",
+  "dependencies": {
+    "happy-dom": "20.11.6"
+  }
+}

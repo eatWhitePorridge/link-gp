@@ -9,6 +9,7 @@
 从上级项目根目录执行：
 
 ```bash
+npm install
 python3 gopay-link/app.py --host 127.0.0.1 --port 8791
 ```
 

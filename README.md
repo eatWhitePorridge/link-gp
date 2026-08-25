@@ -10,6 +10,7 @@
 
 ```bash
 python3 -m pip install -r gopay-link/requirements.txt
+npm install
 python3 gopay-link/app.py --host 127.0.0.1 --port 8791
 ```
 

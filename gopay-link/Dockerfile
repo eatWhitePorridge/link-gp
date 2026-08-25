@@ -1,3 +1,5 @@
+FROM node:24-bookworm-slim AS node_runtime
+
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -10,11 +12,18 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 COPY gopay-link/requirements.txt /tmp/requirements.txt
+COPY package.json package-lock.json ./
+
+COPY --from=node_runtime /usr/local/bin/node /usr/local/bin/node
+COPY --from=node_runtime /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
 
 RUN apt-get update \
-    && apt-get install --no-install-recommends -y ca-certificates nodejs \
+    && apt-get install --no-install-recommends -y ca-certificates \
+    && ln -s /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -s /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
     && rm -rf /var/lib/apt/lists/* \
     && pip install --no-cache-dir -r /tmp/requirements.txt \
+    && npm ci --omit=dev --ignore-scripts \
     && rm -f /tmp/requirements.txt \
     && useradd --system --uid 10001 --create-home app \
     && mkdir -p /data/stripe-bundles \
