@@ -71,13 +71,17 @@ function atobNode(s) {
 }
 
 async function loadSdkSource(sdkUrl) {
-  const cachePath = path.join(__dirname, "_sdk_cache_20260219.js");
-  const useKnownCache = String(sdkUrl || "").includes("/20260219f9f6/");
+  const versionMatch = String(sdkUrl || "").match(/\/sentinel\/([A-Za-z0-9_-]+)\/sdk\.js/);
+  const cachePath = path.join(
+    __dirname,
+    `_sdk_cache_${versionMatch ? versionMatch[1] : "default"}.js`
+  );
+  const useKnownCache = Boolean(versionMatch);
   if (useKnownCache && fs.existsSync(cachePath)) {
     return fs.readFileSync(cachePath, "utf8");
   }
   const src = await fetchText(
-    sdkUrl || "https://sentinel.openai.com/sentinel/20260219f9f6/sdk.js"
+    sdkUrl || "https://chatgpt.com/sentinel/20260810913b/sdk.js"
   );
   if (useKnownCache) {
     try {
@@ -88,18 +92,27 @@ async function loadSdkSource(sdkUrl) {
 }
 
 function patchSdkExportN(src) {
-  const needle = "t.token=ye,t}({})";
-  if (!src.includes(needle)) return src;
-  return src.replace(
-    needle,
-    "t.token=ye,t.__n=typeof _n==='function'?_n:null,t.__D=typeof D==='function'?D:null,t.__$=typeof $==='function'?$:null,t.__Nt=typeof Nt==='function'?Nt:null,t.__Et=typeof Et==='function'?Et:null,t}({})"
-  );
+  const legacyNeedle = "t.token=ye,t}({})";
+  if (src.includes(legacyNeedle)) {
+    return src.replace(
+      legacyNeedle,
+      "t.token=ye,t.__n=typeof _n==='function'?_n:null,t.__D=typeof D==='function'?D:null,t.__$=typeof $==='function'?$:null,t.__Nt=typeof Nt==='function'?Nt:null,t.__Et=typeof Et==='function'?Et:null,t}({})"
+    );
+  }
+  const currentNeedle = "t.token=je,t}({})";
+  if (src.includes(currentNeedle)) {
+    return src.replace(
+      currentNeedle,
+      "t.token=je,t.__Rn=typeof Rn==='function'?Rn:null,t.__D=typeof D==='function'?D:null,t.__SOStart=typeof Mt==='function'?Mt:null,t.__SOSnapshot=typeof qt==='function'?qt:null,t}({})"
+    );
+  }
+  return src;
 }
 
 function looksLikeErrorToken(t) {
   try {
     const text = Buffer.from(String(t), "base64").toString("utf8");
-    return /TypeError|ReferenceError|Cannot read properties|is not defined|is not a function/.test(
+    return /TypeError|ReferenceError|InvalidCharacterError|Cannot read properties|Failed to execute|is not defined|is not a function/.test(
       text
     );
   } catch (_) {
@@ -111,7 +124,7 @@ function normalizedFingerprint(raw) {
   const fp = raw && typeof raw === "object" ? raw : {};
   const ua =
     fp.user_agent ||
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36";
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36";
   const match = String(fp.resolution || "1920x1080").match(/(\d+)\s*[x*]\s*(\d+)/i);
   const width = match ? Number(match[1]) : 1920;
   const height = match ? Number(match[2]) : 1080;
@@ -122,11 +135,11 @@ function normalizedFingerprint(raw) {
   const platformOs = String(
     fp.platform_os || (String(fp.sec_ch_ua_platform || "").includes("macOS") ? "macOS" : "Windows")
   );
-  const chromeMajor = Number(fp.chrome_major || (ua.match(/Chrome\/(\d+)/) || [0, 146])[1]);
-  const fullVersion = String(fp.chrome_full_version || `${chromeMajor}.0.7680.0`);
+  const chromeMajor = Number(fp.chrome_major || (ua.match(/Chrome\/(\d+)/) || [0, 151])[1]);
+  const fullVersion = String(fp.chrome_full_version || `${chromeMajor}.0.0.0`);
   const secChUa = String(
     fp.sec_ch_ua ||
-      `"Not;A=Brand";v="8", "Chromium";v="${chromeMajor}", "Google Chrome";v="${chromeMajor}"`
+      `"Not=A?Brand";v="99", "Google Chrome";v="${chromeMajor}", "Chromium";v="${chromeMajor}"`
   );
   const brands = [];
   for (const m of secChUa.matchAll(/"([^"]+)";v="([^"]+)"/g)) {
@@ -343,7 +356,9 @@ async function createSdkContext(rawFingerprint) {
   window.eval(sdkSource);
   const SDK = window.SentinelSDK;
   if (!SDK) throw new Error("SentinelSDK missing");
-  if (typeof SDK.__n !== "function") throw new Error("SDK.__n not exported");
+  if (typeof SDK.__n !== "function" && typeof SDK.__Rn !== "function") {
+    throw new Error("SDK turnstile solver not exported");
+  }
 
   return { window, document, SDK, fingerprint: fp };
 }
@@ -363,9 +378,11 @@ async function solveWithSdk(ctx, input) {
     ctx.SDK.__D(response, pReq);
   }
 
+  const solveTurnstile =
+    typeof ctx.SDK.__Rn === "function" ? ctx.SDK.__Rn : ctx.SDK.__n;
   const t = await Promise.race([
-    ctx.SDK.__n(response, response.turnstile.dx),
-    new Promise((_, rej) => setTimeout(() => rej(new Error("_n timeout")), 8000)),
+    solveTurnstile(response, response.turnstile.dx),
+    new Promise((_, rej) => setTimeout(() => rej(new Error("turnstile timeout")), 8000)),
   ]);
 
   if (t == null || t === "") throw new Error("_n returned empty");
@@ -388,7 +405,12 @@ async function solveSessionObserverWithSdk(ctx, input) {
   if (!response?.so?.required || !response.so.snapshot_dx) {
     throw new Error("missing required so.snapshot_dx");
   }
-  if (typeof ctx.SDK.__Nt !== "function" || typeof ctx.SDK.__Et !== "function") {
+  const hasCurrentSessionObserver =
+    typeof ctx.SDK.__SOStart === "function" &&
+    typeof ctx.SDK.__SOSnapshot === "function";
+  const hasLegacySessionObserver =
+    typeof ctx.SDK.__Nt === "function" && typeof ctx.SDK.__Et === "function";
+  if (!hasCurrentSessionObserver && !hasLegacySessionObserver) {
     throw new Error("SDK session observer internals not exported");
   }
 
@@ -399,11 +421,18 @@ async function solveSessionObserverWithSdk(ctx, input) {
   if (typeof ctx.SDK.__D === "function") {
     ctx.SDK.__D(response, pReq);
   }
-  // The official SDK starts collector_dx first; __Nt is queued on the same
-  // internal promise chain, so snapshot_dx runs only after collection finishes.
-  ctx.SDK.__Et(response);
+  if (hasCurrentSessionObserver) {
+    ctx.SDK.__SOStart(response);
+  } else {
+    // The official SDK starts collector_dx first; __Nt is queued on the same
+    // internal promise chain, so snapshot_dx runs only after collection finishes.
+    ctx.SDK.__Et(response);
+  }
+  const solveSnapshot = hasCurrentSessionObserver
+    ? ctx.SDK.__SOSnapshot
+    : ctx.SDK.__Nt;
   const so = await Promise.race([
-    ctx.SDK.__Nt(response.so.snapshot_dx),
+    solveSnapshot(response.so.snapshot_dx),
     new Promise((_, rej) => setTimeout(() => rej(new Error("session observer timeout")), 10000)),
   ]);
   if (so == null || so === "") throw new Error("session observer returned empty");

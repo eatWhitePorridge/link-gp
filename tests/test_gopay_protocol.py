@@ -207,6 +207,64 @@ class GoPayCheckoutEligibilityTests(unittest.TestCase):
 
 
 class GoPayApprovalTests(unittest.TestCase):
+    def test_checkout_sentinel_profile_matches_current_web_capture(self) -> None:
+        profile = gopay_extract._sentinel_profile()
+
+        self.assertIn("Chrome/151.0.0.0", profile.user_agent)
+        self.assertEqual(
+            profile.sec_ch_ua,
+            '"Not=A?Brand";v="99", "Google Chrome";v="151", "Chromium";v="151"',
+        )
+        self.assertEqual(profile.resolution, "1512x914")
+        self.assertEqual(profile.language, "id-ID")
+        self.assertEqual(profile.languages, "id-ID")
+        self.assertEqual(profile.cores, 4)
+        self.assertEqual(profile.js_heap_size_limit, 4_395_630_592)
+        self.assertEqual(
+            profile.script_url,
+            "https://connect.facebook.net/en_US/fbevents.js",
+        )
+        self.assertEqual(
+            profile.script_build,
+            "prod-a625aa7240f682c53a83330ea4184be69e64e075",
+        )
+        self.assertEqual(profile.location_search_keys, "promo_campaign")
+
+    def test_checkout_sentinel_splits_config_script_and_runtime_sdk(self) -> None:
+        captured: dict[str, object] = {}
+        session = Mock()
+        session.headers = {"Authorization": "Bearer access-token"}
+        session.post.return_value = FakeResponse({"token": "challenge-token"})
+
+        class FakeSentinelGenerator:
+            def __init__(self, **kwargs: object) -> None:
+                captured.update(kwargs)
+
+            def requirements_token(self) -> str:
+                return "requirements-token"
+
+        with (
+            patch("gopay.sentinel.SentinelGenerator", FakeSentinelGenerator),
+            patch.object(gopay_extract, "log_event"),
+        ):
+            gopay_extract.build_checkout_sentinel_headers(
+                session,
+                "device-id",
+                flow="chatgpt_checkout",
+            )
+
+        self.assertEqual(
+            captured["sdk_url"],
+            "https://connect.facebook.net/en_US/fbevents.js",
+        )
+        self.assertEqual(
+            captured["versioned_sdk_url"],
+            "https://chatgpt.com/sentinel/20260810913b/sdk.js",
+        )
+        self.assertEqual(captured["location_search_keys"], "promo_campaign")
+        self.assertEqual(captured["chrome_major"], 151)
+        self.assertEqual(captured["script_build"], gopay_extract.CHATGPT_CLIENT_VERSION)
+
     def test_direct_script_execution_can_import_embedded_sentinel(self) -> None:
         namespace = runpy.run_path(
             str(Path(gopay_extract.__file__).resolve()),

@@ -1,6 +1,6 @@
 """OpenAI Sentinel 工作量证明（PoW）。
 
-对齐 2026-07 浏览器抓包 + sentinel SDK ``20260219f9f6``：
+对齐 2026-08 浏览器抓包 + sentinel SDK ``20260810913b``：
 
 关键算法：
   - configArray   : **25** 字段反指纹数组（SDK ``getConfig``）
@@ -535,7 +535,7 @@ class SentinelGenerator:
     frame_url: str = ""
     versioned_sdk_url: str = ""
     location_search_keys: str = ""
-    sec_ch_ua: str = '"Not;A=Brand";v="8", "Chromium";v="146", "Google Chrome";v="146"'
+    sec_ch_ua: str = '"Not=A?Brand";v="99", "Google Chrome";v="151", "Chromium";v="151"'
     sec_ch_ua_platform: str = '"Windows"'
     sid: str = field(default_factory=new_device_id)
     resolution: str = "1920x1080"
@@ -548,10 +548,11 @@ class SentinelGenerator:
     timezone_id: str = "Asia/Shanghai"
     platform_os: str = "Windows"
     browser: str = "chrome"
-    chrome_major: int = 146
-    chrome_full_version: str = "146.0.7680.0"
+    chrome_major: int = 151
+    chrome_full_version: str = "151.0.0.0"
     device_memory: float = 8.0
     max_touch_points: int = 0
+    script_build: Optional[str] = None
     # 会话级稳定指纹（对齐同页多次 token 的常量位）
     js_heap_size_limit: int = field(default_factory=lambda: random.choice(_HEAP_LIMITS))
     # navigator/window probe 每次 getConfig 都会重新抽样；显式传值仅供复现。
@@ -588,7 +589,7 @@ class SentinelGenerator:
     def _config_array(self) -> list[Any]:
         """25 字段反指纹数组（SDK getConfig）。
 
-        布局（20260219f9f6）::
+        布局（20260810913b 仍为 25 字段）::
 
           [0]  screen.width + screen.height
           [1]  ``"" + new Date`` 时间串
@@ -596,7 +597,7 @@ class SentinelGenerator:
           [3]  Math.random() / PoW 迭代计数
           [4]  navigator.userAgent
           [5]  随机 script.src（用 SDK URL 占位）
-          [6]  script data-build 相关（抓包常为 null）
+          [6]  script data-build 相关
           [7]  navigator.language
           [8]  navigator.languages.join(",")
           [9]  Math.random() / PoW 耗时 ms（Math.round）
@@ -623,7 +624,7 @@ class SentinelGenerator:
             random.random(),
             self.user_agent,
             self.sdk_url or _SENTINEL_SDK_URL,
-            None,
+            self.script_build or None,
             lang,
             langs,
             random.random(),
@@ -915,7 +916,9 @@ class SentinelGenerator:
             for s in (
                 "TypeError",
                 "ReferenceError",
+                "InvalidCharacterError",
                 "Cannot read properties",
+                "Failed to execute",
                 "is not defined",
                 "is not a function",
             )
