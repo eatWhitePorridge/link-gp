@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import time
 from pathlib import Path
 
@@ -121,6 +122,53 @@ def test_account_protocol_log_is_reduced_to_short_milestone() -> None:
     assert app.simplify_account_log(
         '[2026-08-25 10:31:14] bootstrap.context: {"status":200}'
     ) is None
+
+
+def test_failed_poll_explicitly_reports_generic_decline_each_round() -> None:
+    poll_state = app.simplify_account_log(
+        "[2026-08-25 14:41:13] poll.state: "
+        + json.dumps(
+            {
+                "decision": "failed",
+                "diagnostics": {
+                    "error": {
+                        "code": "checkout_approval_payment_failure_with_payment_error",
+                        "decline_code": "generic_decline",
+                    }
+                },
+            },
+            separators=(",", ":"),
+        )
+    )
+    poll_terminal = app.simplify_account_log(
+        "[2026-08-25 14:41:13] poll.terminal: "
+        + json.dumps(
+            {
+                "decision": "failed",
+                "detail": json.dumps({"decline_code": "generic_decline"}),
+            },
+            separators=(",", ":"),
+        )
+    )
+
+    assert poll_state == {
+        "stage": "result",
+        "level": "error",
+        "message": "GoPay 授权失败：generic_decline",
+    }
+    assert poll_terminal == poll_state
+
+
+def test_only_redirect_terminal_is_reported_as_generated_link() -> None:
+    item = app.simplify_account_log(
+        '[2026-08-25 14:41:13] poll.terminal: {"decision":"redirect"}'
+    )
+
+    assert item == {
+        "stage": "result",
+        "level": "success",
+        "message": "GoPay 授权链接已生成",
+    }
 
 
 def test_batch_parses_results_and_removes_inputs(tmp_path: Path) -> None:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import base64
+import runpy
 import tempfile
 import unittest
 from pathlib import Path
@@ -206,6 +207,178 @@ class GoPayCheckoutEligibilityTests(unittest.TestCase):
 
 
 class GoPayApprovalTests(unittest.TestCase):
+    def test_checkout_sentinel_profile_matches_current_web_capture(self) -> None:
+        profile = gopay_extract._sentinel_profile()
+
+        self.assertIn("Chrome/151.0.0.0", profile.user_agent)
+        self.assertEqual(
+            profile.sec_ch_ua,
+            '"Not=A?Brand";v="99", "Google Chrome";v="151", "Chromium";v="151"',
+        )
+        self.assertEqual(profile.resolution, "1512x914")
+        self.assertEqual(profile.language, "id-ID")
+        self.assertEqual(profile.languages, "id-ID")
+        self.assertEqual(profile.cores, 4)
+        self.assertEqual(profile.js_heap_size_limit, 4_395_630_592)
+        self.assertEqual(
+            profile.script_url,
+            "https://connect.facebook.net/en_US/fbevents.js",
+        )
+        self.assertEqual(
+            profile.script_build,
+            "prod-a625aa7240f682c53a83330ea4184be69e64e075",
+        )
+        self.assertEqual(profile.location_search_keys, "promo_campaign")
+
+    def test_checkout_sentinel_splits_config_script_and_runtime_sdk(self) -> None:
+        captured: dict[str, object] = {}
+        session = Mock()
+        session.headers = {"Authorization": "Bearer access-token"}
+        session.post.return_value = FakeResponse({"token": "challenge-token"})
+
+        class FakeSentinelGenerator:
+            def __init__(self, **kwargs: object) -> None:
+                captured.update(kwargs)
+
+            def requirements_token(self) -> str:
+                return "requirements-token"
+
+        with (
+            patch("gopay.sentinel.SentinelGenerator", FakeSentinelGenerator),
+            patch.object(gopay_extract, "log_event"),
+        ):
+            gopay_extract.build_checkout_sentinel_headers(
+                session,
+                "device-id",
+                flow="chatgpt_checkout",
+            )
+
+        self.assertEqual(
+            captured["sdk_url"],
+            "https://connect.facebook.net/en_US/fbevents.js",
+        )
+        self.assertEqual(
+            captured["versioned_sdk_url"],
+            "https://chatgpt.com/sentinel/20260810913b/sdk.js",
+        )
+        self.assertEqual(captured["location_search_keys"], "promo_campaign")
+        self.assertEqual(captured["chrome_major"], 151)
+        self.assertEqual(captured["script_build"], gopay_extract.CHATGPT_CLIENT_VERSION)
+
+    def test_direct_script_execution_can_import_embedded_sentinel(self) -> None:
+        namespace = runpy.run_path(
+            str(Path(gopay_extract.__file__).resolve()),
+            run_name="gopay_direct_test",
+        )
+        session = Mock()
+        session.headers = {"Authorization": "Bearer access-token"}
+        session.post.return_value = FakeResponse({"token": "challenge-token"})
+
+        class FakeSentinelGenerator:
+            def __init__(self, **_kwargs: object) -> None:
+                pass
+
+            def requirements_token(self) -> str:
+                return "requirements-token"
+
+        namespace["log_event"] = Mock()
+        with patch("gopay.sentinel.SentinelGenerator", FakeSentinelGenerator):
+            headers = namespace["build_approve_sentinel_headers"](
+                session,
+                "device-id",
+            )
+
+        self.assertIn("OpenAI-Sentinel-Token", headers)
+
+    def test_embedded_sentinel_builds_all_headers_and_restores_session(self) -> None:
+        device_id = "device-id"
+        original_headers = {
+            "Authorization": "Bearer access-token",
+            "Content-Type": "application/json",
+            "Origin": "https://chatgpt.com",
+            "oai-device-id": device_id,
+            "X-Unrelated": "preserved",
+        }
+        session = Mock()
+        session.headers = dict(original_headers)
+        session.post.return_value = FakeResponse(
+            {
+                "token": "challenge-token",
+                "turnstile": {"dx": "turnstile-challenge"},
+                "proofofwork": {
+                    "required": True,
+                    "seed": "proof-seed",
+                    "difficulty": "0f",
+                },
+                "so": {"required": True, "snapshot_dx": "observer-challenge"},
+            }
+        )
+
+        class FakeSentinelGenerator:
+            def __init__(self, **kwargs: object) -> None:
+                self.kwargs = kwargs
+
+            def requirements_token(self) -> str:
+                return "requirements-token"
+
+            def solve_pow(self, seed: str, difficulty: str) -> str:
+                self.proof_args = (seed, difficulty)
+                return "proof-token"
+
+            async def _solve_turnstile_t(self, **kwargs: object) -> str:
+                self.turnstile_args = kwargs
+                return "turnstile-token"
+
+            async def _solve_session_observer_token(self, **kwargs: object) -> str:
+                self.observer_args = kwargs
+                return "observer-token"
+
+        with (
+            patch("gopay.sentinel.SentinelGenerator", FakeSentinelGenerator),
+            patch.object(gopay_extract, "log_event"),
+        ):
+            headers = gopay_extract.build_approve_sentinel_headers(session, device_id)
+
+        self.assertEqual(session.headers, original_headers)
+        request = session.post.call_args
+        self.assertEqual(request.args[0], gopay_extract.CHECKOUT_SENTINEL_REQ_URL)
+        self.assertNotIn("Authorization", request.kwargs["headers"])
+        self.assertEqual(json.loads(request.kwargs["data"])["id"], device_id)
+        sentinel = json.loads(headers["OpenAI-Sentinel-Token"])
+        self.assertEqual(
+            sentinel,
+            {
+                "p": "proof-token",
+                "t": "turnstile-token",
+                "c": "challenge-token",
+                "id": device_id,
+                "flow": "checkout_session_approval",
+            },
+        )
+        self.assertEqual(headers["OAI-Telemetry"], "[1,null]")
+        self.assertEqual(headers["OpenAI-Sentinel-So-Token"], "observer-token")
+
+    def test_embedded_sentinel_omits_so_token_when_not_required(self) -> None:
+        session = Mock()
+        session.headers = {"Authorization": "Bearer access-token"}
+        session.post.return_value = FakeResponse({"token": "challenge-token"})
+
+        class FakeSentinelGenerator:
+            def __init__(self, **_kwargs: object) -> None:
+                pass
+
+            def requirements_token(self) -> str:
+                return "requirements-token"
+
+        with (
+            patch("gopay.sentinel.SentinelGenerator", FakeSentinelGenerator),
+            patch.object(gopay_extract, "log_event"),
+        ):
+            headers = gopay_extract.build_approve_sentinel_headers(session, "device-id")
+
+        self.assertNotIn("OpenAI-Sentinel-So-Token", headers)
+        self.assertEqual(session.headers["Authorization"], "Bearer access-token")
+
     def test_http_200_blocked_is_a_business_rejection(self) -> None:
         with self.assertRaisesRegex(
             gopay_extract.GoPayApproveBlockedError,

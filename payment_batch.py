@@ -164,7 +164,48 @@ def extract_token(value: Any) -> str:
     return ""
 
 
-def parse_tokens(text: str) -> list[str]:
+def extract_session_token(value: Any) -> str:
+    if isinstance(value, str):
+        text = value.strip()
+        cookie_match = re.search(
+            r"(?:^|[;\s])__Secure-next-auth\.session-token=([^;\s]+)",
+            text,
+        )
+        if cookie_match:
+            return cookie_match.group(1)
+        if text.startswith(("{", "[")):
+            try:
+                return extract_session_token(json.loads(text))
+            except (json.JSONDecodeError, TypeError):
+                return ""
+        return ""
+    if isinstance(value, dict):
+        aliases = {
+            "sessiontoken",
+            "session_token",
+            "nextauthsessiontoken",
+            "next_auth_session_token",
+            "__secure-next-auth.session-token",
+            "securenextauthsessiontoken",
+        }
+        for key, candidate in value.items():
+            if str(key).lower() in aliases and isinstance(candidate, str):
+                session_token = candidate.strip()
+                if session_token:
+                    return session_token
+        for candidate in value.values():
+            session_token = extract_session_token(candidate)
+            if session_token:
+                return session_token
+    elif isinstance(value, list):
+        for candidate in value:
+            session_token = extract_session_token(candidate)
+            if session_token:
+                return session_token
+    return ""
+
+
+def parse_account_credentials(text: str) -> list[tuple[str, str]]:
     raw = str(text or "").strip()
     if not raw:
         return []
@@ -180,14 +221,19 @@ def parse_tokens(text: str) -> list[str]:
         else:
             candidates = [payload]
 
-    tokens: list[str] = []
-    seen: set[str] = set()
+    credentials: dict[str, str] = {}
     for candidate in candidates:
         token = extract_token(candidate)
-        if token and token not in seen:
-            seen.add(token)
-            tokens.append(token)
-    return tokens
+        if not token:
+            continue
+        session_token = extract_session_token(candidate)
+        if token not in credentials or (session_token and not credentials[token]):
+            credentials[token] = session_token
+    return list(credentials.items())
+
+
+def parse_tokens(text: str) -> list[str]:
+    return [token for token, _session_token in parse_account_credentials(text)]
 
 
 def account_email_from_token(token: str) -> str:
@@ -320,6 +366,8 @@ def child_environment(
     token: str,
     proxy_file: Path,
     state_file: Path,
+    *,
+    session_token: str = "",
 ) -> dict[str, str]:
     method = METHODS[method_id]
     prefix = str(method["prefix"])
@@ -344,6 +392,9 @@ def child_environment(
         env.pop(name, None)
     for name in method["token_envs"]:
         env[name] = token
+    if method_id == "gopay" and session_token:
+        env["GOPAY_SESSION_TOKEN"] = session_token
+        env["PP_SESSION_TOKEN"] = session_token
     env[f"{prefix}_PROXY_SEED_FILE"] = str(proxy_file)
     env[f"{prefix}_PROXY_STATE_FILE"] = str(state_file)
     env[f"{prefix}_WORKERS"] = "1"
@@ -395,6 +446,7 @@ def run_account(
     token: str,
     proxies: list[str],
     run_dir: Path,
+    session_token: str = "",
 ) -> dict[str, Any]:
     method = METHODS[method_id]
     account_hash = hashlib.sha256(token.encode()).hexdigest()[:10]
@@ -404,7 +456,13 @@ def run_account(
     proxy_file = account_dir / "proxy_seeds.txt"
     proxy_file.write_text("\n".join(proxies) + "\n", encoding="utf-8")
     os.chmod(proxy_file, 0o600)
-    env = child_environment(method_id, token, proxy_file, account_dir / "proxy_state.json")
+    env = child_environment(
+        method_id,
+        token,
+        proxy_file,
+        account_dir / "proxy_state.json",
+        session_token=session_token,
+    )
     if method_id == "gopay":
         env["GOPAY_DATA_DIR"] = str(account_dir)
     if method_id == "gcash":
@@ -535,13 +593,15 @@ def main() -> int:
     if not proxy_file.is_file():
         log("[PAYMENT_BATCH][ERROR] 代理池不存在")
         return 2
-    tokens = parse_tokens(token_file.read_text(encoding="utf-8", errors="ignore"))
+    credentials = parse_account_credentials(
+        token_file.read_text(encoding="utf-8", errors="ignore")
+    )
     proxies = [
         line.strip()
         for line in proxy_file.read_text(encoding="utf-8", errors="ignore").splitlines()
         if line.strip()
     ]
-    if not tokens:
+    if not credentials:
         log("[PAYMENT_BATCH][ERROR] 未解析到有效 Access Token")
         return 2
     if not proxies:
@@ -549,7 +609,11 @@ def main() -> int:
         return 2
 
     requested_concurrency = env_int("PAYMENT_BATCH_CONCURRENCY", 0)
-    workers = len(tokens) if requested_concurrency == 0 else min(requested_concurrency, len(tokens))
+    workers = (
+        len(credentials)
+        if requested_concurrency == 0
+        else min(requested_concurrency, len(credentials))
+    )
     start_interval = env_float(
         "PAYMENT_BATCH_START_INTERVAL",
         1.0 if method_id in {"gcash", "gopay"} else 0.0,
@@ -559,9 +623,9 @@ def main() -> int:
     ).expanduser()
     run_dir = root / f"{method_id}_{time.strftime('%Y%m%d-%H%M%S')}_{os.getpid()}"
     run_dir.mkdir(parents=True, exist_ok=True)
-    buckets = assign_proxy_buckets(proxies, len(tokens))
+    buckets = assign_proxy_buckets(proxies, len(credentials))
     log(
-        f"[PAYMENT_BATCH] 方式={method_id}，账号={len(tokens)}，代理={len(proxies)}，并发="
+        f"[PAYMENT_BATCH] 方式={method_id}，账号={len(credentials)}，代理={len(proxies)}，并发="
         f"{'全部(' + str(workers) + ')' if requested_concurrency == 0 else workers}，"
         f"启动间隔={start_interval:.2f}s，"
         f"首次Checkout锁={'启用' if method_id == 'gcash' and fcntl is not None else '关闭'}"
@@ -570,7 +634,7 @@ def main() -> int:
     results: list[dict[str, Any]] = []
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f"{method_id}-batch") as executor:
         futures: dict[Any, int] = {}
-        for index, token in enumerate(tokens, 1):
+        for index, (token, session_token) in enumerate(credentials, 1):
             if index > 1 and start_interval > 0:
                 if STOP_EVENT.wait(start_interval):
                     log("收到停止信号，不再启动新的批量账号", "[WARN] ")
@@ -582,6 +646,7 @@ def main() -> int:
                 token,
                 buckets[index - 1],
                 run_dir,
+                session_token,
             )
             futures[future] = index
         for future in as_completed(futures):

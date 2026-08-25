@@ -210,6 +210,27 @@ _GOPAY_EVENT_RE = re.compile(
 )
 
 
+def poll_failure_message(payload: dict[str, Any]) -> str:
+    reason = ""
+    diagnostics = payload.get("diagnostics")
+    if isinstance(diagnostics, dict):
+        error = diagnostics.get("error")
+        if isinstance(error, dict):
+            reason = str(error.get("decline_code") or error.get("code") or "").strip()
+    if not reason:
+        detail: Any = payload.get("detail")
+        if isinstance(detail, str):
+            try:
+                detail = json.loads(detail)
+            except json.JSONDecodeError:
+                pass
+        if isinstance(detail, dict):
+            reason = str(detail.get("decline_code") or detail.get("code") or "").strip()
+        elif detail:
+            reason = str(detail).strip()
+    return f"GoPay 授权失败：{reason}" if reason else "GoPay 授权失败"
+
+
 def simplify_account_log(raw_line: str) -> dict[str, str] | None:
     text = redact_log(raw_line)
     match = _GOPAY_EVENT_RE.match(text)
@@ -260,11 +281,27 @@ def simplify_account_log(raw_line: str) -> dict[str, str] | None:
             "message": "支付确认已通过" if approved else "支付确认未通过",
         }
     if event_name == "poll.state":
-        if str(payload.get("decision") or "").lower() == "redirect":
+        decision = str(payload.get("decision") or "").lower()
+        if decision == "redirect":
             return None
+        if decision == "failed":
+            return {
+                "stage": "result",
+                "level": "error",
+                "message": poll_failure_message(payload),
+            }
         return {"stage": "result", "level": "info", "message": "等待 GoPay 授权链接"}
     if event_name == "poll.terminal":
-        return {"stage": "result", "level": "success", "message": "GoPay 授权链接已生成"}
+        decision = str(payload.get("decision") or "").lower()
+        if decision == "redirect":
+            return {"stage": "result", "level": "success", "message": "GoPay 授权链接已生成"}
+        if decision == "failed":
+            return {
+                "stage": "result",
+                "level": "error",
+                "message": poll_failure_message(payload),
+            }
+        return {"stage": "result", "level": "warn", "message": "GoPay 授权未完成"}
     if event_name == "flow.failed":
         attempt = int(payload.get("attempt") or 0)
         prefix = f"第 {attempt} 次尝试失败" if attempt else "本次尝试失败"

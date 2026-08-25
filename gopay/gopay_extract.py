@@ -16,6 +16,7 @@ passive captcha data, redirect results, and full redirect URLs are redacted.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import html
 import json
@@ -68,18 +69,47 @@ STRIPE_VERSION = (
     "checkout_manual_approval_preview=v1"
 )
 DEFAULT_STRIPE_RUNTIME_VERSION = "299e1ea907"
+DEFAULT_CHROME_MAJOR = 151
+DEFAULT_CHROME_FULL_VERSION = f"{DEFAULT_CHROME_MAJOR}.0.0.0"
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/136.0.0.0 Safari/537.36"
+    f"Chrome/{DEFAULT_CHROME_FULL_VERSION} Safari/537.36"
 )
-DEFAULT_SEC_CH_UA = '"Chromium";v="136", "Not.A/Brand";v="24", "Google Chrome";v="136"'
+DEFAULT_SEC_CH_UA = (
+    '"Not=A?Brand";v="99", '
+    f'"Google Chrome";v="{DEFAULT_CHROME_MAJOR}", '
+    f'"Chromium";v="{DEFAULT_CHROME_MAJOR}"'
+)
 CHATGPT_CLIENT_VERSION = os.environ.get(
     "GOPAY_CHATGPT_CLIENT_VERSION", "prod-a625aa7240f682c53a83330ea4184be69e64e075"
 ).strip()
 CHATGPT_CLIENT_BUILD_NUMBER = os.environ.get(
     "GOPAY_CHATGPT_CLIENT_BUILD_NUMBER", "9793347"
 ).strip()
+CHECKOUT_SENTINEL_VERSION = (
+    os.environ.get("GOPAY_CHECKOUT_SENTINEL_VERSION", "20260810913b").strip()
+    or "20260810913b"
+)
+CHECKOUT_SENTINEL_REQ_URL = "https://chatgpt.com/backend-api/sentinel/req"
+CHECKOUT_SENTINEL_FRAME_URL = (
+    "https://chatgpt.com/backend-api/sentinel/frame.html?sv="
+    f"{CHECKOUT_SENTINEL_VERSION}"
+)
+CHECKOUT_SENTINEL_VERSIONED_SDK_URL = (
+    f"https://chatgpt.com/sentinel/{CHECKOUT_SENTINEL_VERSION}/sdk.js"
+)
+CHECKOUT_SENTINEL_CONFIG_SCRIPT_URL = (
+    os.environ.get(
+        "GOPAY_SENTINEL_CONFIG_SCRIPT_URL",
+        "https://connect.facebook.net/en_US/fbevents.js",
+    ).strip()
+    or "https://connect.facebook.net/en_US/fbevents.js"
+)
+CHECKOUT_SENTINEL_LOCATION_SEARCH_KEYS = (
+    os.environ.get("GOPAY_SENTINEL_LOCATION_SEARCH_KEYS", "promo_campaign").strip()
+    or "promo_campaign"
+)
 
 _log_file = LOG_DIR / f"gopay_{time.strftime('%Y%m%d-%H%M%S')}.log"
 _dump_counter = 0
@@ -120,6 +150,19 @@ def env_int(
     default: int,
     minimum: int = 1,
     maximum: int = 3600,
+) -> int:
+    try:
+        value = int(os.environ.get(name, "").strip() or default)
+    except ValueError:
+        value = default
+    return min(maximum, max(minimum, value))
+
+
+def env_large_int(
+    name: str,
+    default: int,
+    minimum: int = 1,
+    maximum: int = 16_000_000_000,
 ) -> int:
     try:
         value = int(os.environ.get(name, "").strip() or default)
@@ -872,8 +915,8 @@ def new_session(proxy: str = "") -> Any:
     pre_proxy = os.environ.get("GOPAY_PRE_PROXY", "").strip()
     if CurlCffiSession is not None:
         kwargs: dict[str, Any] = {
-            "impersonate": os.environ.get("GOPAY_TLS_IMPERSONATE", "chrome136").strip()
-            or "chrome136"
+            "impersonate": os.environ.get("GOPAY_TLS_IMPERSONATE", "chrome146").strip()
+            or "chrome146"
         }
         if pre_proxy:
             if CurlOpt is None:
@@ -889,7 +932,10 @@ def new_session(proxy: str = "") -> Any:
 
 
 def accept_language() -> str:
-    return "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7"
+    return (
+        os.environ.get("GOPAY_ACCEPT_LANGUAGE", "id-ID,id;q=0.9").strip()
+        or "id-ID,id;q=0.9"
+    )
 
 
 def stripe_headers() -> dict[str, str]:
@@ -1131,6 +1177,8 @@ def create_checkout(session: Any, device_id: str) -> dict[str, Any]:
     integrity_headers = chatgpt_integrity_headers(session)
     log_event(
         "checkout.integrity",
+        sentinel_version=CHECKOUT_SENTINEL_VERSION,
+        chrome_major=DEFAULT_CHROME_MAJOR,
         sentinel=bool(sentinel_headers.get("OpenAI-Sentinel-Token")),
         sentinel_len=len(str(sentinel_headers.get("OpenAI-Sentinel-Token") or "")),
         telemetry=bool(sentinel_headers.get("OAI-Telemetry")),
@@ -1554,19 +1602,32 @@ def _sentinel_profile() -> Any:
         user_agent=DEFAULT_USER_AGENT,
         sec_ch_ua=DEFAULT_SEC_CH_UA,
         sec_ch_ua_platform='"Windows"',
-        resolution=os.environ.get("GOPAY_BROWSER_RESOLUTION", "1440x900"),
+        resolution=os.environ.get("GOPAY_BROWSER_RESOLUTION", "1512x914"),
         language=BROWSER_LOCALE,
+        languages=os.environ.get("GOPAY_BROWSER_LANGUAGES", BROWSER_LOCALE).strip()
+        or BROWSER_LOCALE,
         locale=accept_language(),
-        cores=env_int("GOPAY_BROWSER_CORES", 8, 1, 64),
+        cores=env_int("GOPAY_BROWSER_CORES", 4, 1, 64),
         timezone_offset_min=420,
         timezone_label="WIB",
         timezone_id=BROWSER_TIMEZONE,
         platform_os="Windows",
         browser="chrome",
-        chrome_major=136,
-        chrome_full_version="136.0.0.0",
+        chrome_major=DEFAULT_CHROME_MAJOR,
+        chrome_full_version=DEFAULT_CHROME_FULL_VERSION,
         device_memory=env_int("GOPAY_BROWSER_DEVICE_MEMORY", 8, 1, 64),
+        js_heap_size_limit=env_large_int(
+            "GOPAY_BROWSER_JS_HEAP_SIZE_LIMIT",
+            4_395_630_592,
+        ),
         max_touch_points=0,
+        script_url=CHECKOUT_SENTINEL_CONFIG_SCRIPT_URL,
+        script_build=os.environ.get(
+            "GOPAY_SENTINEL_SCRIPT_BUILD",
+            CHATGPT_CLIENT_VERSION,
+        ).strip()
+        or CHATGPT_CLIENT_VERSION,
+        location_search_keys=CHECKOUT_SENTINEL_LOCATION_SEARCH_KEYS,
     )
 
 
@@ -1576,9 +1637,41 @@ def build_checkout_sentinel_headers(
     *,
     flow: str = "checkout_session_approval",
 ) -> dict[str, str]:
-    from nicepay.nicepay_link_extractor.kakao_extract import checkout_sentinel_headers
+    from gopay.sentinel import SentinelGenerator
 
     profile = _sentinel_profile()
+    flow = str(flow or "checkout_session_approval").strip() or "checkout_session_approval"
+    generator = SentinelGenerator(
+        device_id=device_id,
+        user_agent=profile.user_agent,
+        sdk_url=profile.script_url,
+        frame_url=CHECKOUT_SENTINEL_FRAME_URL,
+        versioned_sdk_url=CHECKOUT_SENTINEL_VERSIONED_SDK_URL,
+        location_search_keys=profile.location_search_keys,
+        sec_ch_ua=profile.sec_ch_ua,
+        sec_ch_ua_platform=profile.sec_ch_ua_platform,
+        resolution=profile.resolution,
+        language=profile.language,
+        languages=profile.languages,
+        cores=profile.cores,
+        timezone_offset_min=profile.timezone_offset_min,
+        timezone_label=profile.timezone_label,
+        timezone_id=profile.timezone_id,
+        platform_os=profile.platform_os,
+        browser=profile.browser,
+        chrome_major=profile.chrome_major,
+        chrome_full_version=profile.chrome_full_version,
+        device_memory=profile.device_memory,
+        js_heap_size_limit=profile.js_heap_size_limit,
+        script_build=profile.script_build,
+        max_touch_points=profile.max_touch_points,
+    )
+    requirements_p = generator.requirements_token()
+    request_body = {
+        "p": requirements_p,
+        "id": device_id,
+        "flow": flow,
+    }
     removable = (
         "Authorization",
         "Content-Type",
@@ -1600,14 +1693,88 @@ def build_checkout_sentinel_headers(
             saved[name] = session.headers.pop(name)
     os.environ.setdefault("SENTINEL_TURNSTILE_WORKERS", "1")
     try:
-        headers = checkout_sentinel_headers(
-            session,
-            device_id,
-            profile,
-            flow=flow,
+        response = session.post(
+            CHECKOUT_SENTINEL_REQ_URL,
+            data=json.dumps(request_body, separators=(",", ":")),
+            headers={
+                "Content-Type": "text/plain;charset=UTF-8",
+                "Origin": "https://chatgpt.com",
+                "Referer": CHECKOUT_SENTINEL_FRAME_URL,
+                "User-Agent": profile.user_agent,
+                "sec-ch-ua": profile.sec_ch_ua,
+                "sec-ch-ua-mobile": "?0",
+                "sec-ch-ua-platform": profile.sec_ch_ua_platform,
+            },
+            timeout=CHATGPT_TIMEOUT,
         )
     finally:
         session.headers.update(saved)
+
+    if response.status_code != 200:
+        raise GoPayError(f"GoPay approve Sentinel HTTP {response.status_code}")
+    try:
+        payload = response.json() or {}
+    except (TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise GoPayError("GoPay approve Sentinel returned invalid JSON") from exc
+    if not isinstance(payload, Mapping):
+        raise GoPayError("GoPay approve Sentinel returned invalid payload")
+    challenge_token = str(payload.get("token") or "")
+    if not challenge_token:
+        raise GoPayError("GoPay approve Sentinel response missing token")
+
+    turnstile_field: str | None = None
+    turnstile = payload.get("turnstile") or {}
+    turnstile_required = bool(isinstance(turnstile, Mapping) and turnstile.get("dx"))
+    if turnstile_required:
+        turnstile_field = asyncio.run(
+            generator._solve_turnstile_t(  # noqa: SLF001 - embedded SDK runtime
+                requirements_p=requirements_p,
+                response=dict(payload),
+            )
+        )
+        if not turnstile_field:
+            raise GoPayError("GoPay approve Sentinel turnstile token missing")
+
+    proof = requirements_p
+    pow_config = payload.get("proofofwork") or {}
+    if isinstance(pow_config, Mapping) and pow_config.get("required"):
+        seed = str(pow_config.get("seed") or "")
+        if not seed:
+            raise GoPayError("GoPay approve Sentinel proof seed missing")
+        proof = generator.solve_pow(seed, str(pow_config.get("difficulty") or ""))
+
+    session_observer_token = ""
+    session_observer = payload.get("so") or {}
+    session_observer_required = bool(
+        isinstance(session_observer, Mapping) and session_observer.get("required")
+    )
+    if session_observer_required:
+        session_observer_token = asyncio.run(
+            generator._solve_session_observer_token(  # noqa: SLF001 - embedded SDK runtime
+                requirements_p=requirements_p,
+                response=dict(payload),
+                flow=flow,
+            )
+        )
+        if not session_observer_token:
+            raise GoPayError("GoPay approve Sentinel session observer token missing")
+
+    headers = {
+        "OpenAI-Sentinel-Token": json.dumps(
+            {
+                "p": proof,
+                "t": turnstile_field,
+                "c": challenge_token,
+                "id": device_id,
+                "flow": flow,
+            },
+            separators=(",", ":"),
+        ),
+        "OAI-Telemetry": "[1,null]",
+    }
+    if session_observer_token:
+        headers["OpenAI-Sentinel-So-Token"] = session_observer_token
+
     sentinel_token = str(headers.get("OpenAI-Sentinel-Token") or "")
     telemetry = str(headers.get("OAI-Telemetry") or "")
     if not sentinel_token or not telemetry:
@@ -1625,12 +1792,18 @@ def build_checkout_sentinel_headers(
     log_event(
         "sentinel.generated",
         flow=flow,
+        version=CHECKOUT_SENTINEL_VERSION,
+        chrome_major=profile.chrome_major,
+        config_script=profile.script_url,
+        search_keys=profile.location_search_keys,
         sentinel=bool(sentinel_token),
         sentinel_len=len(sentinel_token),
         telemetry=bool(telemetry),
         telemetry_len=len(telemetry),
         pow=bool(sentinel_payload.get("p")),
+        turnstile_required=turnstile_required,
         turnstile=bool(sentinel_payload.get("t")),
+        session_observer_required=session_observer_required,
         session_observer=bool(headers.get("OpenAI-Sentinel-So-Token")),
         session_observer_len=len(str(headers.get("OpenAI-Sentinel-So-Token") or "")),
     )
@@ -1682,6 +1855,8 @@ def chatgpt_approve(
         checkout=safe_identifier(checkout["checkout_id"]),
         proxy=proxy_label(proxy),
         session=safe_identifier(session_id),
+        sentinel_version=CHECKOUT_SENTINEL_VERSION,
+        chrome_major=DEFAULT_CHROME_MAJOR,
         sentinel=bool(sentinel_headers.get("OpenAI-Sentinel-Token")),
         sentinel_len=len(str(sentinel_headers.get("OpenAI-Sentinel-Token") or "")),
         telemetry_len=len(str(sentinel_headers.get("OAI-Telemetry") or "")),
@@ -1708,6 +1883,7 @@ def chatgpt_approve(
         result=result,
         proxy=proxy_label(proxy),
         session=safe_identifier(session_id),
+        sentinel_version=CHECKOUT_SENTINEL_VERSION,
         attestation=bool(attestation),
         observation=observation,
         dump=dump_path.name if dump_path else "missing",

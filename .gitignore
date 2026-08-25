@@ -2,6 +2,7 @@
 __pycache__/
 *.py[cod]
 .venv/
+node_modules/
 
 # Local environment
 .env
@@ -30,6 +31,7 @@ dumps/
 *_batch_results.json
 *.log
 ui-server.log
+gopay/_sdk_cache_*.js
 
 # Generated inspection data
 payment_methods*.json
